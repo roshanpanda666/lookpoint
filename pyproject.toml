@@ -1,0 +1,33 @@
+[project]
+name = "lookpoint"
+version = "0.1.0"
+description = "Move the mouse with your eyes and click with a pinch, using a laptop webcam (Linux, X11)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mediapipe>=0.10.35",
+  "ai-edge-litert>=2.0",
+  "opencv-contrib-python>=4.10",
+  "numpy>=2",
+  "python-xlib>=0.33",
+]
+
+[project.scripts]
+lookpoint = "lookpoint.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-xdist>=3.9.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lookpoint"]
+artifacts = ["src/lookpoint/assets/*.task"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
