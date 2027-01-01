@@ -19,6 +19,8 @@ tests/photos/
 # Stored user data (normally in ~/.local/share/lookpoint)
 calibration.json
 calibration.new
+settings.json
+settings.new
 
 # Secrets
 .env

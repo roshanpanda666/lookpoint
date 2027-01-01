@@ -1,4 +1,5 @@
-"""Hand poses, the pinch, and what a pinch does."""
+"""Hand poses, the pinch, the index flick, and what they do."""
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from math import hypot, pi
@@ -35,6 +36,9 @@ class HandFrame:
 
     x, y: the wrist, 0 to 1 across the frame, x growing towards the user's right. The wrist stays where
     it is while the fingers pinch. size: palm length as a share of the frame height; small is far away.
+    index: the index fingertip seen from its knuckle, in palm lengths and along the axes of the palm, so it
+    says what the finger does, however the hand is held, moved or turned. others: the same for the middle of
+    ring and little finger. turn: the matrix from those axes to the picture's (right, down, away).
     """
     x: float
     y: float
@@ -42,6 +46,9 @@ class HandFrame:
     pose: Pose
     pinch: float  # thumb to index distance divided by palm length
     aspect: float = 16 / 9
+    index: tuple = (0.0, 0.0, 0.0)
+    others: tuple = (0.0, 0.0, 0.0)
+    turn: tuple | None = None  # None if the palm cannot be measured
 
     @staticmethod
     def of(world, image, aspect):
@@ -54,7 +61,22 @@ class HandFrame:
             return None
         # A hand tilted at the camera looks short but keeps its width, so take the larger one.
         return HandFrame(1 - float(image[0, 0]), float(image[0, 1]), max(flat(0, 9), flat(5, 17)),
-                         pose_of(world), float(np.linalg.norm(p[4] - p[8]) / palm), aspect)
+                         pose_of(world), float(np.linalg.norm(p[4] - p[8]) / palm), aspect, *_fingers(world))
+
+
+def _fingers(world):
+    """The last three fields of HandFrame."""
+    wrist, knuckle, little = world[0], world[5], world[17]
+    along = (knuckle + little) / 2 - wrist
+    out = np.cross(knuckle - wrist, little - wrist)
+    size = np.linalg.norm(world[9] - wrist)
+    if not np.isfinite(world).all() or min(np.linalg.norm(along), size) < 1e-6 or np.linalg.norm(out) < 1e-9:
+        return (0.0,) * 3, (0.0,) * 3, None
+    along, out = along / np.linalg.norm(along), out / np.linalg.norm(out)
+    turn = np.column_stack([np.cross(along, out), along, out])
+    place = lambda tip, base: tuple(((tip - base) @ turn / size).tolist())
+    return (place(world[8], knuckle), place((world[16] + world[20]) / 2, (world[13] + little) / 2),
+            tuple(map(tuple, turn.tolist())))
 
 
 class PinchDetector:
@@ -212,6 +234,155 @@ class PinchAim:
         self._origin, self._last = f, t
         self._fx.reset()
         self._fy.reset()
+
+
+class HandMouse:
+    """Carrying the hand moves the cursor, like a mouse on a desk. This is for hand only, without the eyes.
+    `lift` is lifting that mouse: the hand can then go back without taking the cursor along."""
+    JITTER = 0.002  # share of the frame width; a resting hand trembles less than this
+
+    def __init__(self, gain):
+        """gain: pixels for a movement across the whole camera frame."""
+        self.gain = gain
+        self._fx, self._fy = OneEuro(1.0, 8.0), OneEuro(1.0, 8.0)
+        self._last = None
+
+    def lift(self):
+        self._last = None
+
+    def process(self, hand, t):
+        """Returns how many pixels to the right and down the cursor should go now."""
+        x, y = hand.x, hand.y / hand.aspect
+        if self._last is None:
+            self._fx.reset()
+            self._fy.reset()
+            self._ox, self._oy = self._fx.filter(x, 0), self._fy.filter(y, 0)
+            self._last = t
+            return 0.0, 0.0
+        dt, self._last = (t - self._last) / 1000, t
+        dx, dy = self._fx.filter(x, dt) - self._ox, self._fy.filter(y, dt) - self._oy
+        far = hypot(dx, dy)
+        if far <= self.JITTER:
+            return 0.0, 0.0
+        k = 1 - self.JITTER / far
+        self._ox += dx * k
+        self._oy += dy * k
+        return dx * k * self.gain, dy * k * self.gain
+
+
+@dataclass(frozen=True)
+class Scroll:
+    """One flick of the index finger. clicks: how many steps of the wheel it is worth."""
+    down: bool
+    clicks: int
+
+
+class ScrollFlick:
+    """Flicking the index finger down scrolls down, flicking it up scrolls up.
+
+    Only what the finger does on the hand counts (see HandFrame.index), so carrying, turning or tilting the
+    whole hand does nothing. A flick counts when its stroke ends, because the first half of a pinch or a
+    fist looks just the same: those end with the fingers closed, and then it was no flick.
+
+    Afterwards the finger has to come back to where it started. That way back never scrolls, however late
+    it comes, up to STAY. The same way can be flicked again at once, the other way after a short rest.
+    """
+    TRAVEL = 0.25  # palm lengths the tip must go up or down
+    WINDOW = 200  # ms it may take for that; slower is no flick
+    UPRIGHT = 1.5  # a flick goes this much more up or down than across the palm
+    ALONE = 0.6  # if ring and little finger go this share of the way, too, the whole hand opens or closes
+    GROWS = 0.03  # palm lengths per frame; a stroke that grows less has ended
+    QUIET = 0.09  # palm lengths; a finger that stays within this rests
+    SETTLE = 150  # ms of rest before the first flick, and before one the other way
+    BACK = 0.2  # the finger is back when it is this close to where the flick began; must be below TRAVEL
+    STAY = 1500  # ms; a finger that rests this long after a flick has found a new place to start from
+    GAP = 150  # ms without a hand, which a fast finger causes by its blur, that do not matter
+    APART = PinchDetector.OPEN  # thumb and index closer than this: that is a pinch, not a flick
+
+    def __init__(self, clicks=3, enabled=True):
+        """clicks: wheel steps per flick, the speed of the scrolling."""
+        self.clicks, self.enabled = clicks, enabled
+        self._last = NEVER
+        self._seen = deque()  # (t, hand) of the last WINDOW ms
+        self.reset()
+
+    def reset(self):
+        """Forgets everything. The finger has to rest before the next flick."""
+        self._seen.clear()
+        self._state = "unrested"  # then ready, out (flicked) and back (may flick the same way again)
+        self._rest = self._stroke = None
+        self._way, self._home, self._peak = 0, None, 0.0
+
+    def process(self, hand, t, busy=False):
+        """hand: None when none is visible. busy: nothing may scroll now, for example during a pinch.
+        Returns a Scroll, once per flick."""
+        if busy or not self.enabled or t - self._last > self.GAP or (hand and not self._usable(hand)):
+            self.reset()
+        if hand is None or busy or not self.enabled or not self._usable(hand):
+            return None
+        self._last = t
+        rested = self._rested(hand, t)
+        if self._state == "unrested" and rested >= self.SETTLE:
+            self._become("ready")
+        elif self._state == "out":
+            out = self._moved(self._home, hand)[1] * self._way
+            self._peak = max(self._peak, out)
+            if out <= min(self._peak / 2, self.BACK):
+                self._become("back")
+            elif rested >= self.STAY:
+                self._become("ready")
+        elif self._state == "back" and rested >= self.SETTLE:
+            self._become("ready")
+        if self._state in ("unrested", "out"):
+            return None
+        return self._flick(hand, t)
+
+    def _flick(self, hand, t):
+        if self._stroke:
+            start, way, length = self._stroke
+            now = self._moved(start, hand)[1] * way
+            if now > length + self.GROWS:
+                self._stroke = start, way, now
+                return None
+            self._stroke = None
+            self._become("out")
+            self._way, self._home, self._peak = way, start, length
+            return Scroll(way > 0, self.clicks)
+        while self._seen and self._seen[0][0] < t - self.WINDOW:
+            self._seen.popleft()
+        for _, start in self._seen:
+            dx, dy = self._moved(start, hand)
+            if abs(dy) < self.TRAVEL or abs(dy) < self.UPRIGHT * abs(dx):
+                continue
+            if abs(self._moved(start, hand, "others")[1]) >= self.ALONE * abs(dy):
+                continue
+            way = 1 if dy > 0 else -1
+            if self._state == "ready" or way == self._way:
+                self._stroke = start, way, abs(dy)
+                break
+        self._seen.append((t, hand))
+        return None
+
+    def _become(self, state):
+        self._state = state
+        self._seen.clear()
+
+    def _usable(self, hand):
+        return hand.size >= PinchAim.MIN_SIZE and hand.pose is Pose.OTHER and hand.pinch >= self.APART \
+            and hand.turn is not None
+
+    def _rested(self, hand, t):
+        """For how long the finger has kept its place, ms."""
+        if self._rest is None or hypot(*self._moved(self._rest[1], hand)) > self.QUIET:
+            self._rest = t, hand
+        return t - self._rest[0]
+
+    @staticmethod
+    def _moved(start, hand, finger="index"):
+        """Where the tip is now, compared to where the hand would have taken it if the finger had kept its
+        shape: across the palm, and down in the picture, in palm lengths."""
+        d = [b - a for a, b in zip(getattr(start, finger), getattr(hand, finger))]
+        return d[0], sum(r * v for r, v in zip(hand.turn[1], d))
 
 
 class FistPause:

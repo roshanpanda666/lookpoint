@@ -32,3 +32,9 @@ def test_loading_the_models_takes_the_network_away():
     r = subprocess.run([sys.executable, "-c", CODE], capture_output=True, text=True, timeout=30)
     print(r.stdout)
     assert "OFFLINE" in r.stdout, r.stderr
+
+
+def test_the_control_window_has_no_network_either():
+    code = "import lookpoint.gui, socket; socket.socket()"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert "PermissionError" in r.stderr

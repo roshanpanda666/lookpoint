@@ -9,20 +9,39 @@ import time
 from pathlib import Path
 
 
+def _between(kind, limits):
+    """For argparse: a number within these limits."""
+    def number(text):
+        value = kind(text)
+        if not limits[0] <= value <= limits[1]:
+            raise argparse.ArgumentTypeError(f"{text} is not between {limits[0]} and {limits[1]}")
+        return value
+    number.__name__ = kind.__name__  # argparse names it when the text is no number
+    return number
+
+
 def main(argv=None):
+    from . import store
+
     p = argparse.ArgumentParser(prog="lookpoint", description="Move the mouse with your eyes, click with a pinch.")
-    p.add_argument("command", nargs="?", default="run", choices=["run", "calibrate", "check", "preview"],
+    p.add_argument("command", nargs="?", default="run", choices=["run", "calibrate", "check", "preview", "gui"],
                    help="run (default): calibrates first if needed; calibrate: measure your eyes again; "
-                        "check: test the setup; preview: show what the camera sees, without touching the mouse")
+                        "check: test the setup; preview: show what the camera sees, without touching the mouse; "
+                        "gui: the control window, which has its own settings and ignores the options below")
     p.add_argument("--camera", help="for calibrate, check and preview: device, number or part of its name "
                                     "(default: the built-in one)")
     p.add_argument("--monitor", help="for calibrate: name of the monitor to control (default: the laptop's own)")
     p.add_argument("--no-snap", action="store_true", help="do not jump to buttons and links")
+    p.add_argument("--no-scroll", action="store_true", help="do not scroll when the index finger flicks")
+    p.add_argument("--scroll-speed", type=_between(int, store.SCROLL_SPEED), default=3, metavar="N",
+                   help="wheel steps per flick of the index finger, 1 to 10 (default: %(default)s)")
+    p.add_argument("--sensitivity", type=_between(float, store.SENSITIVITY), default=1.0, metavar="F",
+                   help="how far the cursor travels when the pinched hand moves, 0.3 to 3 (default: %(default)s)")
     p.add_argument("--pause-key", default="ctrl+alt+p", metavar="KEYS", help="default: %(default)s")
     p.add_argument("--quit-key", default="ctrl+alt+q", metavar="KEYS", help="default: %(default)s")
     a = p.parse_args(argv)
     try:
-        sys.exit({"run": run, "calibrate": run, "check": check, "preview": preview}[a.command](a))
+        sys.exit({"run": run, "calibrate": run, "check": check, "preview": preview, "gui": gui}[a.command](a))
     except (RuntimeError, LookupError, ValueError) as e:
         sys.exit(f"lookpoint: {e}")
     except KeyboardInterrupt:
@@ -86,8 +105,10 @@ class App:
 
     def __init__(self, root, args):
         self.root, self.args, self.error = root, args, None
+        self.quit_on_failure = True  # the control window rather shows what went wrong and stays open
         self._engine = self._controller = self._label = self._keys = self._targets = self._pointer = None
-        self._window = None
+        self._window = self._make = None
+        self.calibrating = False
         self._toggle, self._quit = threading.Event(), threading.Event()
         self._poll()
 
@@ -97,9 +118,29 @@ class App:
     def quit(self):
         self._quit.set()
 
+    @property
+    def engine(self):
+        """The camera and the models, while they run."""
+        return self._engine
+
+    @property
+    def controller(self):
+        """What the eyes and the hand do to the mouse, while something is controlled."""
+        return self._controller
+
+    @property
+    def status(self):
+        """The word for ui.StatusLabel, or None while nothing is controlled."""
+        if not self._controller:
+            return None
+        e = self._engine
+        return ("off" if not e else "starting" if e.brightness is None else
+                "dark" if e.dark else self._controller.state)
+
     # --- calibration ---
 
-    def calibrate(self, camera, monitor):
+    def calibrate(self, camera, monitor, then=None):
+        """then(window): called instead of taking control when the calibration window closes."""
         from . import store
         from .ui import CalibrationWindow
 
@@ -128,22 +169,31 @@ class App:
             return text
 
         def done(window):
-            self._window = None
+            self._window, self.calibrating = None, False
             if window.error:
                 self.error = window.error
+            if then:
+                return then(window)
             if self.error or not window.run.outcome or self.args.command == "calibrate":
                 return self.root.quit()
             self.control(camera, monitor, store.load())
-        self._window = CalibrationWindow(self.root, monitor, camera, describe, done)
+        self.calibrating = True  # before the window: opening it lets other windows run, and the camera is needed here
+        try:
+            self._window = CalibrationWindow(self.root, monitor, camera, describe, done)
+        except BaseException:
+            self.calibrating = False
+            raise
 
     # --- control ---
 
-    def control(self, camera, monitor, saved):
+    def control(self, camera, monitor, saved=None):
+        """saved: the calibration, or None for hand only, where the eyes do not move the cursor."""
         from . import targets
         from .control import Controller
         from .ui import StatusLabel
         from .x11 import Hotkeys, Pointer
 
+        self._toggle.clear()
         self._camera, self._monitor = camera, monitor
         self._snap = not self.args.no_snap and targets.available()
         if not self.args.no_snap and not self._snap:
@@ -151,10 +201,13 @@ class App:
         self._pointer = Pointer(monitor)
         self._keys = Hotkeys({self.args.pause_key: self.toggle, self.args.quit_key: self.quit})
         self._make = lambda: Controller(
-            saved.model, monitor.width, monitor.height, monitor.px_per_cm, monitor.deg, self._pointer,
-            self._targets or (lambda: []), saved.error_deg)
+            saved and saved.model, monitor.width, monitor.height, monitor.px_per_cm, monitor.deg, self._pointer,
+            self._targets or (lambda: []), saved and saved.error_deg,
+            scroll=not self.args.no_scroll, scroll_clicks=self.args.scroll_speed,
+            sensitivity=self.args.sensitivity)
         self._label = StatusLabel(self.root, monitor, self.toggle)
-        print(f"Control is on for {monitor.name}. {self.args.pause_key} pauses, {self.args.quit_key} quits.")
+        print(f"Control is on for {monitor.name}{'' if saved else ', hand only'}. "
+              f"{self.args.pause_key} pauses, {self.args.quit_key} quits.")
         self._resume()
 
     def _resume(self):
@@ -164,9 +217,8 @@ class App:
         if self._snap:
             self._targets = TargetFinder(self._monitor)
         c = self._controller = self._make()
-        self._engine = Engine(
-            self._camera.path,
-            lambda t, r: c.on_face(t, r and r.features, r is None or r.steady), c.on_hand, self._failed)
+        on_face = (lambda t, r: c.on_face(t, r and r.features, r is None or r.steady)) if c.gaze else None
+        self._engine = Engine(self._camera.path, on_face, c.on_hand, self._failed)
 
     def _pause(self):
         """Closes the camera, too."""
@@ -178,29 +230,45 @@ class App:
 
     def _failed(self, text):
         self.error = text
-        self.quit()
+        if self.quit_on_failure:
+            self.quit()
 
     def _poll(self):
         if self._quit.is_set():
             return self.root.quit()
-        if self._label:
+        if self._controller:
             if self._toggle.is_set():
                 self._toggle.clear()
                 self._pause() if self._engine else self._resume()
-            e = self._engine
-            self._label.show("off" if not e else "starting" if e.brightness is None else
-                             "dark" if e.dark else self._controller.state)
+            self._label.show(self.status)
         self.root.after(80, self._poll)
+
+    def stop_control(self):
+        """Gives the mouse and the shortcuts back. The windows stay."""
+        if self._engine:
+            self._pause()
+        if self._label:
+            self._label.close()
+            self._label = None
+        if self._keys:
+            self._keys.close()
+            self._keys = None
+        if self._pointer:
+            self._pointer.close()
+            self._pointer = None
+        self._controller = self._make = None
 
     def close(self):
         if self._window:
             self._window.stop()
-        if self._engine:
-            self._pause()
-        if self._keys:
-            self._keys.close()
-        if self._pointer:
-            self._pointer.close()
+        self.stop_control()
+
+
+def gui(a):
+    """The control window: start, stop, calibrate and the settings, all in one place."""
+    from .gui import open_window
+
+    return open_window(a)
 
 
 def check(a):
@@ -254,14 +322,15 @@ def check(a):
 
 
 def preview(a):
-    """What the models see, to find good light and to practise the pinch."""
+    """What the models see, to find good light and to practise the pinch and the flick."""
     import cv2
 
-    from .core.hand import FistPause, PinchAim
+    from .core.hand import FistPause, PinchAim, ScrollFlick
     from .tracking import FaceTracker, HandTracker, choose_camera, open_capture
 
     capture = open_capture(choose_camera(a.camera).path)
     face, hand, pinch, fist = FaceTracker(), HandTracker(), PinchAim(1000), FistPause()
+    scroll, flicked = ScrollFlick(enabled=not a.no_scroll), ("", float("-inf"))
     title = "Lookpoint preview (Esc closes)"
     try:
         while True:
@@ -273,6 +342,8 @@ def preview(a):
             f, h = face.detect(rgb, t), hand.detect(rgb, t)
             pinch.process(h, t)
             fist.process(h, t)
+            if flick := scroll.process(h, t, fist.paused or pinch.down):
+                flicked = ("down" if flick.down else "up", t)
             height, width = bgr.shape[:2]
             if f:
                 for i in (33, 133, 159, 145, 263, 362, 386, 374):
@@ -285,6 +356,8 @@ def preview(a):
             bgr = cv2.flip(bgr, 1)
             lines = [f"eyes: {'steady' if f.steady else 'blink'}" if f else "eyes: no face",
                      f"hand: {h.pose.value}, pinch {h.pinch:.2f}{' PINCHED' if pinch.down else ''}" if h else "hand: none",
+                     f"flick: SCROLLED {flicked[0].upper()}" if t - flicked[1] < 1200 else
+                     "flick: bend the index finger to scroll",
                      "paused by fist (open palm resumes)" if fist.paused else ""]
             for i, line in enumerate(lines):
                 cv2.putText(bgr, line, (20, 40 + 34 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)

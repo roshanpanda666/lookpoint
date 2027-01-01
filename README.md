@@ -24,9 +24,16 @@ The session must be X11, not Wayland (`echo $XDG_SESSION_TYPE`). At the login sc
 
 ```sh
 .venv/bin/lookpoint check       # camera, monitors, shortcuts; tells you what is missing
-.venv/bin/lookpoint preview     # what the camera sees; practise the pinch here, the mouse stays yours
+.venv/bin/lookpoint preview     # what the camera sees; practise the pinch and the flick, the mouse stays yours
 .venv/bin/lookpoint             # calibrates the first time, then takes control
 .venv/bin/lookpoint calibrate   # calibrate again
+.venv/bin/lookpoint gui         # the control window, with everything in it
+```
+
+For a launcher in the application menu:
+
+```sh
+./scripts/install-desktop.sh   # only for you, no root; prints how to remove it
 ```
 
 By default it uses the built-in camera and the laptop's own screen. For others:
@@ -47,12 +54,17 @@ The models print a few `INFO:` lines at the start. They mean nothing.
 | Pinch and let go | Left click where you looked when the fingers met, even if your eyes have moved on |
 | Pinch, move the hand, let go | Moves the locked cursor first, for small targets. Then clicks |
 | Pinch, then make a fist or take the hand away | Cancels the click |
+| Flick the index finger down, or up | Scrolls down, or up, under the cursor. The finger on its way back does nothing |
 | Hold a fist for half a second | Pauses. Hold an open palm to resume |
 | **Ctrl+Alt+P**, or click the label in the corner | Pauses and turns the camera off. The same resumes |
 | **Ctrl+Alt+Q** | Quits |
 | Move the real mouse | The mouse wins. The eyes take over 1.5 seconds after it rests |
 
 Change the shortcuts with `--pause-key` and `--quit-key`, for example `--pause-key super+shift+e`.
+
+**The flick** is a quick bend or stretch of the index finger, with the thumb held apart. Keep the hand relaxed or point with the index finger; a flat open palm does not scroll. Lookpoint measures the finger on the hand, so carrying, turning or tilting the whole hand scrolls nothing. Neither does a pinch, a fist or the finger on its way back. After a click, rest the finger for a moment (0.15 s) before you flick. To change direction, do the same. Turn it off with `--no-scroll`, or set the wheel steps per flick with `--scroll-speed` (1 to 10, normally 3).
+
+`--sensitivity` (0.3 to 3, normally 1) sets how far the cursor goes when you move the pinched hand.
 
 The label in the bottom right corner shows the state: following, no face, looking away, mouse in use, pinch, paused.
 
@@ -66,6 +78,20 @@ The label in the bottom right corner shows the state: following, no face, lookin
 
 Turn it off with `--no-snap`.
 
+## The control window
+
+`lookpoint gui` has everything in one window:
+
+- Start, stop, pause and calibrate, and what Lookpoint is doing at the moment
+- The camera picture, to check light and framing. To practise pinch and flick, use `lookpoint preview`
+- Camera, monitor, and the error of the last calibration
+- **Eyes and hand** or **hand only**
+- Snapping, scrolling and its speed, hand sensitivity, and the two shortcuts
+
+It remembers all this in `~/.local/share/lookpoint/settings.json`. The command line does not use that file; it has its own options. Only one Lookpoint can run at a time. The quit shortcut closes the window, too.
+
+**Hand only** needs no calibration. The open hand carries the cursor, a pinch clicks, and a flick scrolls. To move your hand back without the cursor, make a short fist or take the hand out of view, like lifting a mouse. Hold the fist for half a second and it pauses. While pinched, the hand moves the cursor slower, for small targets.
+
 ## If it is not accurate
 
 - `lookpoint check` says the picture is black: open the camera shutter, or turn on a light.
@@ -75,7 +101,7 @@ Turn it off with `--no-snap`.
 
 ## Privacy
 
-Camera frames exist only in memory, and each is dropped after it is measured. Nothing is recorded and nothing can be sent: MediaPipe, the library with the models, tries to report usage to Google, so before loading it Lookpoint has the kernel refuse all internet connections of its own process (`offline.py`). The only file it keeps is `~/.local/share/lookpoint/calibration.json`: numbers, plus the names of the camera and the monitor. For snapping it reads the positions of controls, never their text.
+Camera frames exist only in memory, and each is dropped after it is measured. The preview in the control window holds the newest picture for as long as it is shown, and that one too is overwritten by the next. Nothing is recorded and nothing can be sent: MediaPipe, the library with the models, tries to report usage to Google, so before loading it Lookpoint has the kernel refuse all internet connections of its own process (`offline.py`). It keeps two files, both numbers and names: `~/.local/share/lookpoint/calibration.json` and `settings.json` from the control window. For snapping it reads the positions of controls, never their text.
 
 ## How it works
 
@@ -86,12 +112,13 @@ Camera frames exist only in memory, and each is dropped after it is measured. No
 | Course of the calibration, accuracy check | `core/calibration.py` |
 | Steady cursor, and which moment a click meant | `core/fixation.py` |
 | Choice of the most probable control | `core/snap.py` |
-| Pinch, nudge, fist and palm | `core/hand.py` |
+| Pinch, nudge, fist, palm and the scroll flick | `core/hand.py` |
 | Ties eyes, hand and mouse together | `control.py` |
-| Mouse, monitors, shortcuts | `x11.py` |
+| Mouse, wheel, monitors, shortcuts | `x11.py` |
 | Positions of controls, in its own process | `targets.py`, `atspi_scan.py` |
 | No network for this process | `offline.py` |
-| Windows, command line | `ui.py`, `cli.py` |
+| Calibration and settings on disk | `store.py` |
+| Windows, control window, command line | `ui.py`, `gui.py`, `cli.py` |
 
 Eyes and hand come from the same frames, so a pinch is matched to the gaze at the moment the fingers met, however long the processing took. One exception, taken from the phone app: if your eyes had arrived somewhere new less than 90 ms before the pinch, the click goes to the place before, because nobody finds and clicks a target that fast.
 
@@ -105,11 +132,15 @@ sudo apt install xvfb
 .venv/bin/pytest -n 4
 ```
 
-The tests never touch your mouse or camera. One runs the whole program on a virtual screen with a simulated person: calibrate, follow, pinch a real button, pause, take over with the mouse, quit. The simulation shows that the logic is right. It says nothing about the accuracy with your eyes.
+The tests never touch your mouse or camera. Two of them run the whole program on a virtual screen with a simulated person: one calibrates, follows, pinches a real button, flicks to scroll it, pauses, takes over with the mouse and quits; the other opens the control window, uses the hand alone, pauses, changes settings, calibrates and lets the eyes take over. The simulation shows that the logic is right. It says nothing about the accuracy with your eyes, or about how well the flick suits your hand.
 
 ## Limits
 
-- Left click only: no right click, drag or scrolling.
+- Left click and scrolling only: no right click, drag or sideways scrolling.
+- The flick is tested with simulated hands only. How often it is missed or comes by accident with a real hand is not measured.
+- A flick scrolls whatever is under the cursor, so look at what you want to scroll.
+- A flick that brings the index finger to the thumb is a pinch, and clicks.
+- After a flick, a finger that stays away for more than 1.5 seconds starts afresh, so a quick way back then scrolls.
 - One face and one hand. A hand in front of the face interrupts the gaze; the cursor then waits.
 - Tracking goes on behind the lock screen. Pause before you leave.
 

@@ -8,7 +8,7 @@ from sim import DEG, FRAME, H, PX_PER_CM, W, hand
 
 class Mouse:
     def __init__(self):
-        self.at, self.clicks, self.moves = (5, 5), [], 0
+        self.at, self.clicks, self.moves, self.wheel = (5, 5), [], 0, []
 
     def position(self):
         return self.at
@@ -20,6 +20,9 @@ class Mouse:
         self.at = (x, y)
         self.clicks.append((x, y))
 
+    def scroll(self, clicks, down):
+        self.wheel.append((clicks, down))
+
 
 class Exact:
     """Stands in for the gaze model: the features are the position."""
@@ -28,15 +31,22 @@ class Exact:
 
 
 class Desk:
-    def __init__(self, boxes=()):
+    def __init__(self, boxes=(), model=Exact(), **settings):
         self.mouse, self.t = Mouse(), 0.0
-        self.c = Controller(Exact(), W, H, PX_PER_CM, DEG, self.mouse, lambda: list(boxes), 1.0)
+        self.c = Controller(model, W, H, PX_PER_CM, DEG, self.mouse, lambda: list(boxes), 1.0, **settings)
 
     def play(self, n, look, h=None, face=True, steady=True):
         for _ in range(n):
-            self.c.on_face(self.t, look if face else None, steady)
+            if self.c.gaze:
+                self.c.on_face(self.t, look if face else None, steady)
             self.c.on_hand(self.t, h)
             self.t += FRAME
+
+    def flick(self, frames=4, travel=0.4, **kw):
+        """Moves the index fingertip, one frame at a time, as a flick does."""
+        for i in range(frames):
+            self.play(1, A, hand(tip_y=travel * (i + 1) / frames, **kw))
+        self.play(1, A, hand(tip_y=travel, **kw))  # the stroke ends
 
 
 A, B = (400, 300), (1500, 800)
@@ -150,3 +160,143 @@ def test_gaze_slightly_outside_stays_at_the_edge():
     d = Desk()
     d.play(10, (W + 100, -50))
     assert d.mouse.at == (W - 1, 0)
+
+
+def test_an_index_flick_scrolls():
+    d = Desk()
+    d.play(10, A, OPEN)
+    d.flick()
+    assert d.mouse.wheel == [(3, True)] and d.mouse.clicks == []
+
+
+def test_the_scroll_speed_sets_the_steps():
+    d = Desk(scroll_clicks=6)
+    d.play(10, A, OPEN)
+    d.flick(travel=-0.4)
+    assert d.mouse.wheel == [(6, False)]
+
+
+def test_scrolling_can_be_turned_off():
+    d = Desk(scroll=False)
+    d.play(10, A, OPEN)
+    d.flick()
+    assert d.mouse.wheel == []
+
+
+def test_no_scrolling_while_paused():
+    d = Desk()
+    d.play(20, A, hand(0.1, Pose.FIST))
+    assert d.c.state == "paused"
+    d.flick()
+    assert d.mouse.wheel == []
+
+
+def test_no_scrolling_while_the_fingers_are_pinched():
+    d = Desk()
+    d.play(20, A, OPEN)
+    d.play(5, A, PINCHED)
+    d.flick(pinch=0.15)
+    d.play(5, A, OPEN)
+    assert d.mouse.wheel == [] and d.mouse.clicks == [A]
+
+
+def test_no_scrolling_while_the_real_mouse_is_in_use():
+    d = Desk()
+    d.play(10, A, OPEN)
+    d.mouse.at = (1000, 1000)
+    d.play(2, A, OPEN)
+    d.flick()
+    assert d.mouse.wheel == [] and d.c.state == "mouse"
+
+
+def test_a_click_does_not_scroll():
+    """On their way to the thumb and back, the index finger goes as far as in a flick."""
+    d = Desk()
+    d.play(20, A, OPEN)
+    way = [hand(0.8 - 0.13 * i, tip_y=0.09 * i) for i in range(6)]
+    for h in way + [way[-1]] * 4 + way[::-1]:
+        d.play(1, A, h)
+    d.play(20, A, OPEN)
+    assert d.mouse.clicks == [A] and d.mouse.wheel == []
+
+
+def test_hand_only_clicks_where_the_cursor_is_without_any_eyes():
+    d = Desk(model=None)
+    d.mouse.at = (800, 600)
+    d.play(20, A, OPEN)
+    assert d.c.state == "hand" and d.mouse.moves == 0
+    d.play(5, A, PINCHED)
+    assert d.c.state == "pinch"
+    d.play(5, A, OPEN)
+    assert d.mouse.clicks == [(800, 600)]
+    d.play(12, A, None)
+    assert d.c.state == "no hand"
+
+
+def carry(d, fro, to, n=20, **kw):
+    for i in range(n):
+        d.play(1, A, hand(x=fro + (to - fro) * (i + 1) / n, **kw))
+    d.play(10, A, hand(x=to, **kw))
+
+
+def test_hand_only_carries_the_cursor_without_clicking():
+    d = Desk(model=None)
+    d.mouse.at = (400, 500)
+    d.play(10, A, hand(x=0.3))
+    carry(d, 0.3, 0.5)
+    assert d.mouse.at[0] == pytest.approx(400 + 0.2 * 60 * PX_PER_CM, abs=20) and d.mouse.at[1] == 500
+    assert d.mouse.clicks == []
+    at = d.mouse.at
+    for i in range(12):  # a short fist lifts the mouse
+        d.play(1, A, hand(x=0.5 - 0.2 * i / 11, pose=Pose.FIST))
+    assert d.mouse.at == at and d.c.state != "paused"
+    carry(d, 0.3, 0.9)
+    assert d.mouse.at == (W - 1, 500)  # and the edge stops it
+
+
+def test_hand_only_is_faster_with_more_sensitivity():
+    ends = []
+    for s in (0.5, 1.0):
+        d = Desk(model=None, sensitivity=s)
+        d.play(10, A, hand(x=0.3))
+        carry(d, 0.3, 0.5)
+        ends.append(d.mouse.at[0] - 5)
+    assert ends[1] == pytest.approx(2 * ends[0], abs=3)
+
+
+def test_hand_only_snaps_to_a_button():
+    d = Desk([Box(700, 480, 760, 510)], model=None)
+    d.mouse.at = (400, 500)
+    d.play(10, A, hand(x=0.3))
+    carry(d, 0.3, 0.3 + 325 / (60 * PX_PER_CM))
+    assert d.mouse.at == (730, 495)
+
+
+def test_hand_only_does_not_click_on_another_monitor():
+    d = Desk(model=None)
+    d.mouse.at = (-300, 400)
+    d.play(20, A, OPEN)
+    assert d.c.state == "elsewhere"
+    d.play(5, A, PINCHED)
+    d.play(5, A, OPEN)
+    assert d.mouse.clicks == [] and d.mouse.at == (-300, 400)
+
+
+def test_hand_only_pauses_with_a_fist_and_lets_the_real_mouse_win():
+    d = Desk(model=None)
+    d.play(10, A, hand(x=0.3))
+    d.play(20, A, hand(x=0.3, pose=Pose.FIST))
+    assert d.c.state == "paused"
+    carry(d, 0.3, 0.6)
+    assert d.mouse.moves == 0
+    d.play(12, A, hand(x=0.6, pose=Pose.OPEN))
+    d.mouse.at = (1000, 1000)
+    carry(d, 0.6, 0.4)
+    assert d.mouse.at == (1000, 1000) and d.c.state == "mouse"
+
+
+def test_hand_only_scrolls_too():
+    d = Desk(model=None)
+    d.play(10, A, OPEN)
+    d.flick()
+    assert d.mouse.wheel == [(3, True)]

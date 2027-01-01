@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 
-from lookpoint.core.hand import (Cancel, Down, FistPause, HandFrame, Move, PinchAim, PinchDetector, Pose, Up, pose_of)
-from sim import FRAME, hand
+from lookpoint.core.hand import (Cancel, Down, FistPause, HandFrame, HandMouse, Move, PinchAim, PinchDetector, Pose, Up, pose_of)
+from sim import FRAME, hand, jointed_hand
 
 
 def play(aim, frames, t=0.0):
@@ -103,12 +103,41 @@ def test_poses():
     assert pose_of(shape(0.12, 0.10)) is Pose.OTHER
 
 
-def test_hand_frame_is_mirrored_and_measures_true_distances():
+def landmarks():
+    """Wrist low, hand upright, index tip above it and the thumb beside it."""
     image = np.full((21, 3), 0.5)
     image[:, 2] = 0
     image[0] = (0.3, 0.8, 0)
     image[9] = (0.3, 0.6, 0)
     image[4], image[8] = (0.30, 0.5, 0), (0.33, 0.5, 0)
-    f = HandFrame.of(shape(0.12, 0.10), image, 16 / 9)
+    return image
+
+
+def test_hand_frame_is_mirrored_and_measures_true_distances():
+    f = HandFrame.of(shape(0.12, 0.10), landmarks(), 16 / 9)
     assert f.x == pytest.approx(0.7)
     assert f.pinch == pytest.approx(0.03 * 16 / 9 / 0.2)
+
+
+def test_the_fingers_are_measured_on_the_hand_and_not_in_the_picture():
+    """What the scroll gesture needs: only bending a finger changes its numbers."""
+    f = jointed_hand()
+    for other in (jointed_hand(x=0.2, y=0.4), jointed_hand(turn=(50, 20, -40)), jointed_hand(thumb=1)):
+        assert other.index == pytest.approx(f.index) and other.others == pytest.approx(f.others)
+    assert np.linalg.norm(np.subtract(jointed_hand(index=50).index, f.index)) > 0.4
+    assert jointed_hand(index=50).others == pytest.approx(f.others)
+
+
+def test_a_palm_that_cannot_be_measured_gives_no_finger():
+    assert HandFrame.of(np.zeros((21, 3)), landmarks(), 16 / 9).turn is None
+
+
+def test_carrying_the_hand_moves_the_mouse_and_lifting_it_does_not():
+    m = HandMouse(1000)
+    go = lambda xs, t: np.sum([m.process(hand(x=x), t + i * FRAME) for i, x in enumerate(xs)], axis=0)
+    dx, dy = go([0.3] * 5 + [0.3 + 0.01 * i for i in range(21)] + [0.5] * 20, 0)
+    assert dx == pytest.approx(200, abs=5) and dy == 0
+    m.lift()
+    assert go([0.2] * 10, 2000) == pytest.approx([0, 0])
+    rng = np.random.default_rng(1)
+    assert np.abs(go(0.2 + rng.normal(0, 0.001, 300), 3000)).max() < 3  # trembling

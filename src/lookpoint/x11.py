@@ -96,6 +96,14 @@ class Pointer:
             xtest.fake_input(self._d, X.ButtonRelease, 1)
             self._d.sync()
 
+    def scroll(self, clicks, down):
+        """Turns the wheel where the pointer is; the window below it decides what that means."""
+        button = 5 if down else 4
+        for _ in range(max(1, int(clicks))):
+            xtest.fake_input(self._d, X.ButtonPress, button)
+            xtest.fake_input(self._d, X.ButtonRelease, button)
+        self._d.sync()
+
     def close(self):
         self._d.close()
 

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Lookpoint
+GenericName=Gaze mouse
+Comment=Move the mouse with your eyes and click with a pinch
+Exec=lookpoint gui
+Icon=lookpoint
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=gaze;eye;eyes;webcam;mouse;pointer;hand;pinch;accessibility;
+StartupNotify=true
+StartupWMClass=Lookpoint

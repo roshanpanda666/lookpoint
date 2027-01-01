@@ -3,7 +3,7 @@ import threading
 from dataclasses import dataclass
 
 from .core.fixation import FixationFilter, FixationTrail, History
-from .core.hand import Cancel, Down, FistPause, Move, PinchAim, Up
+from .core.hand import Cancel, Down, FistPause, HandMouse, Move, PinchAim, Pose, ScrollFlick, Up
 from .core.snap import SnapEngine
 
 
@@ -31,34 +31,49 @@ class Held:
 class Controller:
     """The camera threads call `on_face` and `on_hand`. Positions are pixels of the calibrated monitor.
 
-    pointer: has position(), move(x, y) and click(x, y).
+    pointer: has position(), move(x, y), click(x, y) and scroll(clicks, down).
     targets: returns the boxes of the controls on this monitor.
+    model: None for hand only. Then the hand carries the cursor, and the eyes do nothing.
     """
     YIELD = 1500  # ms without gaze control after the user moved the mouse by hand
     AWAY = 0.2  # further outside the monitor than this share of it, the user looks elsewhere
-    NUDGE_CM = 18.0  # cursor travel for a hand movement across the whole camera frame
+    NUDGE_CM = 18.0  # cursor travel for a pinched hand that moves across the whole camera frame
+    CARRY_CM = 60.0  # the same for an open hand, in hand only
 
-    def __init__(self, model, width, height, px_per_cm, deg, pointer, targets=lambda: [], error_deg=None):
+    def __init__(self, model, width, height, px_per_cm, deg, pointer, targets=lambda: [], error_deg=None,
+                 scroll=True, scroll_clicks=3, sensitivity=1.0):
         self.model, self.width, self.height, self.deg = model, width, height, deg
         self.pointer, self.targets = pointer, targets
+        self.gaze = model is not None
+        self._px_per_cm = px_per_cm
         self._filter = FixationFilter(width, height, deg)
         self._trail, self._history = FixationTrail(), History()
         self._snapper = SnapEngine(SnapEngine.sigma_for(error_deg) * deg, deg)
-        self._pinch, self._fist = PinchAim(self.NUDGE_CM * px_per_cm), FistPause()
+        self._pinch, self._fist, self._carry = PinchAim(0), FistPause(), HandMouse(0)
+        self.set_sensitivity(sensitivity)
+        self._at = self._aim = None  # hand only: the cursor before snapping, and what it marks
+        self._fine = SnapEngine(0.33 * deg, deg)  # a hand aims better than the eyes
+        self._fine.radius = 0.55 * deg
+        self.scroll = ScrollFlick(scroll_clicks, scroll)
         self._held = None
-        self._tracking = "no face"
+        self._tracking = "no face" if self.gaze else "no hand"
         self._put, self._yield_until = None, float("-inf")
         self._now = 0.0
         self._lock = threading.RLock()
 
     @property
     def state(self):
-        """One of: paused, pinch, mouse, no face, away, on."""
+        """One of: paused, pinch, mouse, no face, away, on. In hand only: hand, no hand, elsewhere."""
         if self._fist.paused:
             return "paused"
         if self._held:
             return "pinch"
         return "mouse" if self._now < self._yield_until else self._tracking
+
+    def set_sensitivity(self, factor):
+        """How far the cursor travels when the hand moves."""
+        self._pinch.gain = self.NUDGE_CM * self._px_per_cm * factor
+        self._carry.gain = self.CARRY_CM * self._px_per_cm * factor
 
     def on_face(self, t, features, steady=True):
         """features: None when no face is visible. steady: False while the lids move."""
@@ -85,6 +100,9 @@ class Controller:
     def on_hand(self, t, hand):
         """hand: None when no hand is visible."""
         with self._lock:
+            if not self.gaze:  # nothing else watches the clock or the real mouse then
+                self._now = t
+                self._watch_mouse(t)
             self._fist.process(hand, t)
             event = self._pinch.process(None if self._fist.paused else hand, t)
             if isinstance(event, Down):
@@ -103,6 +121,33 @@ class Controller:
                 self._click(x, y)
             elif isinstance(event, Cancel):
                 self._held = None
+            if not self.gaze:
+                self._carry_cursor(t, hand)
+            flick = self.scroll.process(hand, t, self._fist.paused or self._pinch.down or t < self._yield_until)
+            if flick:
+                self.pointer.scroll(flick.clicks, flick.down)
+
+    def _carry_cursor(self, t, hand):
+        """Hand only: the open hand takes the cursor along. A fist, like lifting a mouse, leaves it there."""
+        seen = hand is not None and hand.size >= PinchAim.MIN_SIZE
+        self._tracking = "hand" if seen else "no hand"
+        if not seen or hand.pose is Pose.FIST or self._fist.paused or self._pinch.down or t < self._yield_until:
+            self._carry.lift()
+            self._at = self._aim = None
+            return
+        if self._at is None:
+            self._at = self.pointer.position()
+            if self._at == self._inside(*self._at):
+                self._aim = Aim(*self._at)
+        dx, dy = self._carry.process(hand, t)
+        if dx or dy:
+            x, y = self._at = self._inside(self._at[0] + dx, self._at[1] + dy)
+            self._aim = Aim(x, y, self._fine.pick(x, y, self.targets()))
+            self._move(*self._aim.point)
+        if self._aim:
+            self._history.add(t, self._aim)
+        else:  # nothing to click until the hand brings the cursor over
+            self._tracking = "elsewhere"
 
     def _nudged_to(self):
         snap = self._held.snapper.pick(*self._held.at, self.targets())

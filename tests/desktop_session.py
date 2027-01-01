@@ -40,18 +40,12 @@ class FakeEngine:
         rest = dict(person.head)
         while self.running:
             if self.on_hand is None:
-                run = calibration and calibration.run
-                target = (run.dot if run else None) or look
-                person.head = dict(rest)
-                if run and run.phase is Phase.MOVE:
-                    key, size = [("pitch", 9), ("yaw", 9), ("z", 8), ("x", 4)][run.index]
-                    person.head[key] += size * np.sin(t / 700)
+                f = person.calibrate(calibration and calibration.run, t, rest, look)
                 time.sleep(FRAME / 1000 / SPEED)
             else:
-                target = look
+                f = person.features(*look)
                 time.sleep(FRAME / 1000)
             t += FRAME
-            f = person.features(*target)
             self.on_face(t, tracking.FaceReading(f, 0.0, None, True))
             if self.on_hand:
                 self.on_hand(t, fingers)
@@ -80,6 +74,9 @@ import tkinter as tk, sys
 r = tk.Tk(); r.geometry('1920x1000+0+0')
 for name, x, y in (('A', 400, 300), ('B', 1500, 700)):
     tk.Button(r, text=name, command=lambda n=name: print(n, flush=True)).place(x=x, y=y, width=240, height=160, anchor='center')
+for button, way in ((4, 'up'), (5, 'down')):
+    r.bind_all(f'<Button-{button}>', lambda e, w=way: print('scroll ' + w, flush=True))
+r.update(); print('ready', flush=True)
 r.mainloop()
 """
 
@@ -122,8 +119,13 @@ def script():
     key("space")
     wait("control started", lambda: engines[-1].on_hand)
     buttons = subprocess.Popen([sys.executable, "-c", BUTTONS], stdout=subprocess.PIPE, text=True)
-    pressed = []
-    threading.Thread(target=lambda: [pressed.append(l.strip()) for l in buttons.stdout], daemon=True).start()
+    pressed, scrolled = [], []
+    assert buttons.stdout.readline().strip() == 'ready'  # a busy computer takes its time to show them
+
+    def listen():
+        for line in buttons.stdout:
+            (scrolled if line.startswith("scroll") else pressed).append(line.strip())
+    threading.Thread(target=listen, daemon=True).start()
     try:
         time.sleep(1.5)
         fingers, look = hand(0.8), (400, 300)
@@ -139,6 +141,25 @@ def script():
         fingers = hand(0.8)
         wait("pinch pressed B", lambda: pressed == ["B"])
         wait("cursor follows again", lambda: near(400, 300))
+
+        def stroke(*places):
+            """Bends the index finger, about one camera frame per place."""
+            global fingers
+            for tip in places:
+                fingers = hand(0.8, tip_y=tip)
+                time.sleep(0.04)
+        time.sleep(0.4)  # right after a click the finger has to rest first
+        stroke(0.0, 0.15, 0.30, 0.45, 0.60)
+        wait("an index flick scrolled down", lambda: scrolled)
+        time.sleep(0.5)
+        stroke(0.45, 0.30, 0.15, 0.0)  # the way back must not scroll up
+        time.sleep(0.5)
+        assert scrolled == ["scroll down"] * 3, scrolled
+        stroke(-0.15, -0.30, -0.45, -0.60)
+        wait("a flick the other way scrolled up", lambda: scrolled[3:] == ["scroll up"] * 3)
+        stroke(-0.45, -0.30, -0.15, 0.0)
+        time.sleep(0.5)
+        assert len(scrolled) == 6 and pressed == ["B"], (scrolled, pressed)
 
         key("Control_L", "Alt_L", "p")
         wait("shortcut closes the camera", lambda: not engines[-1].running)

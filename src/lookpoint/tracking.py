@@ -248,11 +248,15 @@ class Engine:
     the gaze at that moment carry the same time.
 
     on_face(t, FaceReading or None), on_hand(t, HandFrame or None) and on_error(text) are called on those
-    threads. Without on_hand the hand model is not loaded.
+    threads. Without on_hand the hand model is not loaded, and without both it only holds the camera open.
+
+    Set keep_frame while a window shows the picture: `frame` is then the newest one, overwritten by the
+    next and never kept anywhere else.
     """
 
     def __init__(self, path, on_face, on_hand=None, on_error=print):
         self.fps, self.brightness = 0.0, None
+        self.keep_frame, self.frame = False, None
         self._path, self._on_error, self._running = path, on_error, True
         self._slots, self._threads = [], [threading.Thread(target=self._guard, args=(self._capture,), daemon=True)]
         for create, callback in ((FaceTracker, on_face), (HandTracker, on_hand)):
@@ -270,6 +274,7 @@ class Engine:
         for t in self._threads:
             if t is not threading.current_thread():
                 t.join(5)
+        self.frame = None
 
     @property
     def dark(self):
@@ -306,6 +311,7 @@ class Engine:
                 last = t
                 self.brightness = float(bgr[::16, ::16].mean())
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                self.frame = rgb if self.keep_frame else None
                 for s in self._slots:
                     s.put((t, rgb))
         finally:

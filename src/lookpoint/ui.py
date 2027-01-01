@@ -121,8 +121,10 @@ class StatusLabel:
     LOOKS = {"on": ("Following your eyes", "#35d07f"), "no face": ("No face", "#8a94a0"),
              "away": ("Looking away", "#8a94a0"), "mouse": ("Mouse in use", "#8a94a0"),
              "pinch": ("Pinch", ACCENT), "paused": ("Paused", "#ffa53d"), "off": ("Paused, camera off", "#ffa53d"),
-             "dark": ("Camera picture is black", "#ff6b6b"), "starting": ("Starting", "#8a94a0")}
-    WIDTH, HEIGHT = 190, 26
+             "dark": ("Camera picture is black", "#ff6b6b"), "starting": ("Starting", "#8a94a0"),
+             "hand": ("Following your hand", "#35d07f"), "no hand": ("No hand", "#8a94a0"),
+             "elsewhere": ("Mouse is on another monitor", "#8a94a0")}
+    WIDTH, HEIGHT = 220, 26
 
     def __init__(self, root, monitor, clicked):
         m = monitor
@@ -138,3 +140,6 @@ class StatusLabel:
             self._state = state
             text, color = self.LOOKS[state]
             self._label.config(text=f"● {text}", fg=color)
+
+    def close(self):
+        self._w.destroy()

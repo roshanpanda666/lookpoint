@@ -58,13 +58,24 @@ def screen(tmp_path):
     x.wait(10)
 
 
-@needs_xvfb
-def test_calibrate_follow_click_pause_and_quit(screen, tmp_path):
-    """A simulated person uses the whole program; see desktop_session.py."""
-    r = subprocess.run([sys.executable, str(Path(__file__).with_name("desktop_session.py"))],
-                       env=screen, capture_output=True, text=True, timeout=100)
+def session(name, screen, seconds):
+    r = subprocess.run([sys.executable, str(Path(__file__).with_name(name))],
+                       env=screen, capture_output=True, text=True, timeout=seconds)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "SESSION OK" in r.stdout
+    return r.stdout
+
+
+@needs_xvfb
+def test_calibrate_follow_click_scroll_pause_and_quit(screen, tmp_path):
+    """A simulated person uses the whole program; see desktop_session.py."""
+    assert "SESSION OK" in session("desktop_session.py", screen, 120)
+
+
+@needs_xvfb
+def test_the_control_window_starts_pauses_and_keeps_its_settings(screen, tmp_path):
+    """The real window with a simulated camera; see gui_session.py."""
+    assert "WINDOW OK" in session("gui_session.py", screen, 120)
+    assert (tmp_path / "data/lookpoint/settings.json").exists()
 
 
 GTK = """

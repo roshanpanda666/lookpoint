@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import pytest
 
-from lookpoint.core.hand import Pose
+from lookpoint.core.hand import Pose, ScrollFlick
 from lookpoint.tracking import ASSETS, FaceTracker, HandTracker
 
 PHOTOS = Path(__file__).parent / "photos"
@@ -57,3 +57,20 @@ def test_open_hand_is_not_a_pinch_and_thumbs_up_is_a_fist():
 def test_blank_picture_has_no_face_or_hand():
     blank = np.zeros((480, 640, 3), np.uint8)
     assert use(FaceTracker, blank) == [None] and use(HandTracker, blank) == [None]
+
+
+@pytest.mark.parametrize("move", [(0, 0), (30, 0), (0, 12)])
+def test_a_real_hand_that_is_carried_and_turned_does_not_scroll(move):
+    """The photo jumps about like a hand in a hurry; move: pixels to the side and degrees, per picture."""
+    img = photo("victory.jpg")
+    h, w = img.shape[:2]
+
+    def at(i):
+        m = cv2.getRotationMatrix2D((w / 2, h / 2), move[1] * i, 0.7)
+        m[0, 2] += move[0] * i
+        return cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    steps = [0] * 12 + [1, 2, 3, 4] + [4] * 8 + [3, 2, 1, 0] + [0] * 8
+    hands = use(HandTracker, *(at(i) for i in steps))
+    assert sum(h is not None and h.turn is not None and h.pose is Pose.OTHER for h in hands) > 30
+    flick = ScrollFlick()
+    assert [e for i, h in enumerate(hands) if (e := flick.process(h, 1 + 33 * i))] == []
